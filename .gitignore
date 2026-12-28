@@ -1,0 +1,25 @@
+# Allow only project sources and reviewed documentation by default.
+/*
+!/.gitignore
+!/.gitattributes
+!/*.py
+!/*.cjs
+!/inkbridge-capture-auto-layers.qmd
+!/requirements.txt
+!/package.json
+!/package-lock.json
+!/README.md
+!/AGENTS.md
+!/ROADMAP.md
+!/HANDOFF.md
+!/docs/
+/docs/*
+!/docs/*.md
+!/vector-study/
+/vector-study/*
+!/vector-study/*.py
+!/vector-study/*.cjs
+**/local.*
+**/*_local.py
+**/secrets.*
+**/ib-*

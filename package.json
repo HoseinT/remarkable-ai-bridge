@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "katex": "^0.19.2",
+    "marked": "^18.4.4",
+    "playwright": "^1.66.1"
+  },
+  "name": "inkbridge",
+  "private": true
+}

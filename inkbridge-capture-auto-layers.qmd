@@ -1,0 +1,1105 @@
+VERSION 3.29.1.0
+
+; InkBridge 0.9.1 experimental automatic layers: single-page native image insertion; portrait only.
+; Integration anchor identified from ingatellent/xovi-qmd-extensions,
+; 3.29/quickSettingsPartialOrFullScreenshot.qmd.
+; Independent UI implementation; no dependence on that extension.
+; Requires qt-resource-rebuilder, xovi-message-broker, framebuffer-spy,
+; rm-shot and /home/root/inkbridge-outbox.
+
+AFFECT [[2328484894988065446]]
+IMPORT net.asivery.XoviMessageBroker 2.0
+TRAVERSE ?#[[7713531976371484]]
+LOCATE AFTER [[8397993708429497603]]#[[7713694313857736]]
+INSERT {
+    Item {
+        id: inkBridge
+        anchors.fill: parent
+        z: 50000
+        visible: width > 0 && height > width
+        property int stateMode: 0
+        property real x0: 0
+        property real y0: 0
+        property real x1: 0
+        property real y1: 0
+        property bool tracking: false
+        property string inputSource: ""
+        property string statusText: ""
+        property string lastSentRequest: ""
+        property var replyQueue: []
+        property var waitingReplies: []
+        Timer {
+            interval: 2000
+            repeat: true
+            running: inkBridge.visible && inkBridge.waitingReplies.length > 0 &&
+                     inkBridge.stateMode === 0 && !inkBridge.replyOpen
+            onTriggered: inkBridge.showWaitingReply()
+        }
+        property int replyIndex: -1
+        property int replyPage: 0
+        property bool replyOpen: false
+        property bool replyAnchored: false
+        property string replyNotice: ""
+        property var nativePlacements: ({})
+        property var nativeAttempted: ({})
+        property var nativeCreated: ({})
+        property var nativeJob: null
+        Timer {
+            id: inkBridgeLayerWait
+            interval: 100
+            repeat: false
+            onTriggered: inkBridge.advanceLayerJob()
+        }
+        property var replyCurrent: replyIndex >= 0 && replyIndex < replyQueue.length ? replyQueue[replyIndex] : null
+        property var replySize: replyCurrent && replyPage < replyCurrent.pages.length ? replyCurrent.pages[replyPage] : [500, 300]
+        property real leftEdge: Math.min(x0, x1)
+        property real topEdge: Math.min(y0, y1)
+        property real rightEdge: Math.max(x0, x1)
+        property real bottomEdge: Math.max(y0, y1)
+        property bool validRegion: rightEdge-leftEdge >= 20 && bottomEdge-topEdge >= 20
+
+        function clamp(v, maxValue) {
+            return Math.max(0, Math.min(maxValue, v))
+        }
+
+        function beginRegion(x, y, source) {
+            if (stateMode !== 1 || tracking)
+                return
+            inputSource = source
+            tracking = true
+            x0 = clamp(x, width)
+            y0 = clamp(y, height)
+            x1 = x0
+            y1 = y0
+        }
+
+        function moveRegion(x, y, source) {
+            if (!tracking || inputSource !== source)
+                return
+            x1 = clamp(x, width)
+            y1 = clamp(y, height)
+        }
+
+        function finishRegion(source) {
+            if (!tracking || inputSource !== source)
+                return
+            tracking = false
+            if (validRegion)
+                stateMode = 2
+            else
+                inputSource = ""
+        }
+
+        function resetSelection() {
+            tracking = false
+            inputSource = ""
+            x0 = 0
+            x1 = 0
+            y0 = 0
+            y1 = 0
+            stateMode = 0
+        }
+
+
+        function cleanUuid(value) {
+            if (value === undefined || value === null)
+                return ""
+            var s = String(value).toLowerCase().replace(/^\{/, "").replace(/\}$/, "")
+            return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s) &&
+                s !== "00000000-0000-0000-0000-000000000000" ? s : ""
+        }
+
+        // Traverse only visible visual items, never write native document state.
+        function visibleItems(start) {
+            var stack = [start]
+            var result = []
+            while (stack.length > 0 && result.length < 5000) {
+                var item = stack.pop()
+                if (!item || item.visible === false)
+                    continue
+                result.push(item)
+                var kids = item.children
+                if (kids)
+                    for (var i = 0; i < kids.length; ++i)
+                        stack.push(kids[i])
+            }
+            return { items: result, complete: stack.length === 0 }
+        }
+
+        function captureContext(quiet) {
+            var context = { documentId: "unknown", pageId: "unknown" }
+            try {
+                var scan = visibleItems(inkBridge.parent)
+                if (!scan.complete)
+                    return context
+                var views = []
+                for (var i = 0; i < scan.items.length; ++i) {
+                    var item = scan.items[i]
+                    if (item.inkBridgeNativeDocumentId !== undefined &&
+                            cleanUuid(item.inkBridgeNativeDocumentId))
+                        views.push(item)
+                }
+                // Refuse to guess in split view or if more than one view is active.
+                if (views.length !== 1) {
+                    if (!quiet)
+                        console.log("InkBridge context: visible document views", views.length)
+                    return context
+                }
+                var view = views[0]
+                context.documentId = cleanUuid(view.inkBridgeNativeDocumentId)
+                var direct = cleanUuid(view.inkBridgeNativePageId)
+                if (direct) {
+                    context.nativePage = true
+                    context.pageId = direct
+                    if (!quiet)
+                        console.log("InkBridge context: native current page", context.documentId, context.pageId)
+                    return context
+                }
+                // A single visible page candidate is a provisional identity.
+                if (quiet)
+                    return context
+                var pages = []
+                var pageScan = visibleItems(view)
+                if (pageScan.complete) {
+                    for (var j = 0; j < pageScan.items.length; ++j) {
+                        var child = pageScan.items[j]
+                        var p = cleanUuid(child.pageId)
+                        if (p && pages.indexOf(p) < 0)
+                            pages.push(p)
+                    }
+                }
+                // Do not guess if the view has several visible page IDs.
+                if (pages.length === 1)
+                    context.pageId = pages[0]
+                console.log("InkBridge context: document", context.documentId,
+                            "page candidates", JSON.stringify(pages), "selected", context.pageId)
+            } catch (error) {
+                console.log("InkBridge context error:", String(error))
+            }
+            return context
+        }
+
+        function sendRegion() {
+            if (!validRegion || stateMode !== 2)
+                return
+            var l = Math.floor(leftEdge * 1404 / width)
+            var t = Math.floor(topEdge * 1872 / height)
+            var r = Math.ceil(rightEdge * 1404 / width)
+            var b = Math.ceil(bottomEdge * 1872 / height)
+            var ctx = captureContext()
+            lastSentRequest = String(Date.now())
+            rememberNativePlacement(lastSentRequest, ctx, [l,t,r-l,b-t])
+            var path = "/home/root/inkbridge-outbox/ib-" + lastSentRequest +
+                "-d" + ctx.documentId + "-p" + ctx.pageId +
+                "-P-" + l + "_" + t + "_" + r + "_" + b + ".png"
+            var args = path + ",600,0," + l + "," + t + "," + r + "," + b
+            stateMode = 3
+            statusText = ""
+            try {
+                var response = inkBridgeBroker.sendSimpleSignal("takeScreenshot", args)
+                statusText = response === "success" ? "Capture requested" : "Capture failed"
+                console.log("InkBridge request:", args, response)
+            } catch (error) {
+                statusText = "Capture failed"
+                console.log("InkBridge error:", error)
+            }
+            inkBridgeRestore.restart()
+        }
+
+
+        function acceptReply(message) {
+            try {
+                var data = JSON.parse(message)
+                if (!data || !/^[a-f0-9]{24}$/.test(data.token) ||
+                    !/^[0-9]{10,16}$/.test(data.request) ||
+                    !cleanUuid(data.doc) || !Array.isArray(data.pages) ||
+                    data.pages.length < 1 || data.pages.length > 80)
+                    return
+                for (var i = 0; i < data.pages.length; ++i) {
+                    var p = data.pages[i]
+                    if (!Array.isArray(p) || p.length !== 2 ||
+                        !Number.isInteger(p[0]) || !Number.isInteger(p[1]) ||
+                        p[0] < 500 || p[0] > 1320 || p[1] < 1 || p[1] > 1450)
+                        return
+                }
+                if (!Array.isArray(data.box) || data.box.length !== 4)
+                    return
+                for (var j = 0; j < 4; ++j)
+                    if (!Number.isInteger(data.box[j]) || data.box[j] < 0)
+                        return
+                if (data.box[2] < 1 || data.box[3] < 1 ||
+                    data.box[0]+data.box[2] > 1404 || data.box[1]+data.box[3] > 1872)
+                    return
+                for (var k = 0; k < replyQueue.length; ++k)
+                    if (replyQueue[k].token === data.token)
+                        return
+                var q = replyQueue.slice()
+                q.push(data)
+                // Never shift indices under an open preview.
+                replyQueue = q
+                console.log("InkBridge reply received", data.request, data.pages.length)
+                var placement = nativePlacements[data.request]
+                if (placement && placement.doc === data.doc && placement.page === data.page &&
+                    JSON.stringify(placement.box) === JSON.stringify(data.box)) {
+                    waitingReplies = waitingReplies.concat([q.length-1])
+                    showWaitingReply()
+                } else if (!replyOpen && stateMode === 0 && visible && data.request === lastSentRequest) {
+                    var ctx = captureContext()
+                    if (ctx.documentId === data.doc && ctx.pageId !== "unknown" && ctx.pageId === data.page)
+                        openReply(q.length-1, true)
+                }
+            } catch (e) {
+                console.log("InkBridge reply error", String(e))
+            }
+        }
+
+        function showWaitingReply() {
+            if (!visible || replyOpen || stateMode !== 0 || !waitingReplies.length)
+                return
+            var ctx = captureContext(true)
+            if (!ctx.nativePage)
+                return
+            for (var i = 0; i < waitingReplies.length; ++i) {
+                var index = waitingReplies[i]
+                var data = replyQueue[index]
+                if (data && data.doc === ctx.documentId && data.page === ctx.pageId) {
+                    openReply(index, true)
+                    return
+                }
+            }
+        }
+
+        function openReply(index, anchor) {
+            if (index < 0 || index >= replyQueue.length || stateMode !== 0)
+                return
+            replyIndex = index
+            var pending = waitingReplies.slice()
+            var at = pending.indexOf(index)
+            if (at >= 0) {
+                pending.splice(at,1)
+                waitingReplies = pending
+            }
+            replyNotice = ""
+            replyPage = 0
+            var data = replyQueue[index]
+            var imageH = data.pages[0][1] * height / 1872
+            var boxBottom = (data.box[1] + data.box[3]) * height / 1872
+            replyAnchored = anchor && boxBottom + imageH + 258 < height
+            replyOpen = true
+        }
+
+        function changeReplyPage(delta) {
+            if (!replyCurrent)
+                return
+            var next = replyPage + delta
+            if (next < 0 || next >= replyCurrent.pages.length)
+                return
+            replyAnchored = false
+            replyPage = next
+        }
+
+        function closeReply() {
+            nativeJob = null
+            inkBridgeLayerWait.stop()
+            replyOpen = false
+            replyAnchored = false
+            replyNotice = ""
+        }
+
+
+        function nativeToolbar() {
+            try {
+                var scan = visibleItems(inkBridge.parent)
+                if (!scan.complete)
+                    return null
+                var matches = []
+                for (var i = 0; i < scan.items.length; ++i) {
+                    var item = scan.items[i]
+                    if (item.inkBridgeNativeToolbar === true &&
+                        item.inkBridgeNativeSceneView && item.inkBridgeNativeController)
+                        matches.push(item)
+                }
+                if (matches.length === 1)
+                    return matches[0]
+                console.log("InkBridge native toolbar candidates", matches.length)
+            } catch (e) {
+                console.log("InkBridge native toolbar error", String(e))
+            }
+            return null
+        }
+
+        function scenePoint(toolbar, x, y) {
+            var view = toolbar.inkBridgeNativeSceneView
+            var point = inkBridge.mapToItem(view, x * width / 1404, y * height / 1872)
+            return view.tileManager.viewToScene(Qt.point(point.x, point.y))
+        }
+
+        function rememberNativePlacement(request, ctx, box) {
+            try {
+                if (!ctx.nativePage || ctx.documentId === "unknown" || ctx.pageId === "unknown")
+                    return
+                var toolbar = nativeToolbar()
+                if (!toolbar)
+                    return
+                var a = scenePoint(toolbar, 0, 0)
+                var b = scenePoint(toolbar, 100, 0)
+                var c = scenePoint(toolbar, 0, 100)
+                var vals = [a.x, a.y, b.x, b.y, c.x, c.y]
+                for (var i = 0; i < vals.length; ++i)
+                    if (typeof vals[i] !== "number" || !isFinite(vals[i]))
+                        return
+                // Portrait transforms must preserve orientation and have independent axes.
+                var det = (b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x)
+                if (!isFinite(det) || det <= 0 || b.x-a.x < 0.01 || c.y-a.y < 0.01)
+                    return
+                nativePlacements[request] = { doc:ctx.documentId, page:ctx.pageId, box:box,
+                    ax:a.x, ay:a.y, bx:(b.x-a.x)/100, by:(b.y-a.y)/100,
+                    cx:(c.x-a.x)/100, cy:(c.y-a.y)/100 }
+                console.log("InkBridge native placement recorded", request, JSON.stringify(nativePlacements[request]))
+            } catch (e) {
+                console.log("InkBridge native placement unavailable", String(e))
+            }
+        }
+
+        function acceptIntoLayer() {
+            if (nativeJob)
+                return
+            replyNotice = ""
+            if (!replyCurrent || !replyOpen || stateMode !== 0)
+                return
+            var data = replyCurrent
+            if (data.pages.length !== 1) {
+                replyNotice = "Multi-image insertion is not enabled yet."
+                return
+            }
+            if (nativeAttempted[data.token]) {
+                replyNotice = "Already attempted. Check the layer."
+                return
+            }
+            if (inkBridgeReplyImage.status !== Image.Ready) {
+                replyNotice = "Reply image is not ready."
+                return
+            }
+            var ctx = captureContext()
+            if (!ctx.nativePage || ctx.documentId !== data.doc || ctx.pageId !== data.page ||
+                ctx.pageId === "unknown") {
+                replyNotice = "Return to the original document and page."
+                return
+            }
+            var p = nativePlacements[data.request]
+            if (!p || p.doc !== data.doc || p.page !== data.page) {
+                replyNotice = "Send a new query with the toolbar visible."
+                return
+            }
+            if (!p.box || JSON.stringify(p.box) !== JSON.stringify(data.box)) {
+                replyNotice = "Selection mismatch. Send a new query."
+                return
+            }
+            var toolbar = nativeToolbar()
+            if (!toolbar) {
+                replyNotice = "Open the native toolbar and try again."
+                return
+            }
+            var w = data.pages[0][0]
+            var h = data.pages[0][1]
+            var left = Math.max(12, Math.min(1404-w-12, data.box[0]))
+            var top = data.box[1]+data.box[3]+12
+            if (top+h > 1872-12) {
+                replyNotice = "Not enough space below this selection."
+                return
+            }
+            var px = left+w/2
+            var py = top+h/2
+            var sx = p.ax+p.bx*px+p.cx*py
+            var sy = p.ay+p.by*px+p.cy*py
+            if (!isFinite(sx) || !isFinite(sy)) {
+                replyNotice = "Cannot verify answer position."
+                return
+            }
+            var url = "file:///home/root/inkbridge-inbox/" + data.token + "-1.png"
+            nativeJob = {token:data.token, request:data.request, doc:data.doc, page:data.page,
+                         toolbar:toolbar, url:url, origin:Qt.point(sx,sy), phase:"start",
+                         created:nativeCreated[data.token] === true, attempted:false}
+            advanceLayerJob()
+        }
+
+        function advanceLayerJob() {
+            var job = nativeJob
+            if (!job)
+                return
+            function valid() {
+                if (nativeJob !== job || !replyOpen || !replyCurrent || replyCurrent.token !== job.token ||
+                    stateMode !== 0 || !job.toolbar || nativeToolbar() !== job.toolbar)
+                    return false
+                var current = captureContext()
+                return current.nativePage && current.documentId === job.doc && current.pageId === job.page
+            }
+            var result = "Page or preview changed."
+            try {
+                if (valid())
+                    result = job.toolbar.inkBridgeInsertNativeImage(job, valid)
+            } catch (e) {
+                result = job.attempted ? "Insertion uncertain; inspect layer." : "Check layers before retrying."
+                console.log("InkBridge layer error", job.phase, String(e))
+            } finally {
+                if (job.created)
+                    nativeCreated[job.token] = true
+                if (job.attempted)
+                    nativeAttempted[job.token] = true
+            }
+            if (nativeJob !== job)
+                return
+            if (!result) {
+                replyNotice = "Waiting for layers..."
+                inkBridgeLayerWait.restart()
+                return
+            }
+            nativeJob = null
+            if (!replyCurrent || replyCurrent.token !== job.token)
+                return
+            if (result !== "requested" && result !== "requested-check-layer") {
+                replyNotice = result
+                console.log("InkBridge insert result", job.phase, result)
+                return
+            }
+            closeReply()
+            statusText = result === "requested" ? "Check InkBridge layer" : "Check writing layer"
+            inkBridgeStatusTimeout.restart()
+            console.log("InkBridge native insert requested", job.request)
+        }
+
+        onVisibleChanged: {
+            if (!visible) {
+                resetSelection()
+                closeReply()
+            }
+        }
+
+        XoviMessageBroker {
+            id: inkBridgeBroker
+            listeningFor: ["inkbridgeAnswer"]
+            function onSignalReceived(sgn, message) {
+                if (sgn === "inkbridgeAnswer")
+                    inkBridge.acceptReply(message)
+                return "ok"
+            }
+        }
+
+        Timer {
+            id: inkBridgeRestore
+            interval: 1800
+            repeat: false
+            onTriggered: {
+                inkBridge.resetSelection()
+                inkBridgeStatusTimeout.restart()
+            }
+        }
+
+        Timer {
+            id: inkBridgeStatusTimeout
+            interval: 2500
+            repeat: false
+            onTriggered: inkBridge.statusText = ""
+        }
+
+        Rectangle {
+            id: inkBridgeLaunch
+            visible: inkBridge.stateMode === 0 && !inkBridge.replyOpen
+            width: 140
+            height: 66
+            anchors.right: parent.right
+            anchors.rightMargin: 24
+            anchors.top: parent.top
+            anchors.topMargin: 160
+            radius: 8
+            color: "white"
+            border.width: 2
+            border.color: "black"
+            Text {
+                anchors.centerIn: parent
+                text: "Send region"
+                font.pixelSize: 20
+                color: "black"
+            }
+            TapHandler {
+                acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Finger | PointerDevice.Generic
+                gesturePolicy: TapHandler.ReleaseWithinBounds
+                onTapped: {
+                    inkBridge.statusText = ""
+                    inkBridge.stateMode = 1
+                }
+            }
+        }
+
+        Item {
+            id: inkBridgeOverlay
+            anchors.fill: parent
+            visible: inkBridge.stateMode === 1 || inkBridge.stateMode === 2
+
+            Rectangle {
+                anchors.fill: parent
+                color: "transparent"
+                border.color: "black"
+                border.width: 2
+            }
+
+            MultiPointTouchArea {
+                anchors.fill: parent
+                minimumTouchPoints: 1
+                maximumTouchPoints: 1
+                mouseEnabled: false
+                enabled: inkBridge.stateMode === 1
+                touchPoints: [
+                    TouchPoint { id: inkBridgeFinger }
+                ]
+                onPressed: inkBridge.beginRegion(inkBridgeFinger.x, inkBridgeFinger.y, "finger")
+                onUpdated: inkBridge.moveRegion(inkBridgeFinger.x, inkBridgeFinger.y, "finger")
+                onReleased: {
+                    inkBridge.moveRegion(inkBridgeFinger.x, inkBridgeFinger.y, "finger")
+                    inkBridge.finishRegion("finger")
+                }
+                onCanceled: {
+                    if (inkBridge.inputSource === "finger" && inkBridge.tracking)
+                        inkBridge.resetSelection()
+                }
+            }
+
+            Item {
+                id: inkBridgePenArea
+                anchors.fill: parent
+
+                DragHandler {
+                    id: inkBridgePenDrag
+                    target: null
+                    enabled: inkBridge.stateMode === 1
+                    acceptedDevices: PointerDevice.Stylus | PointerDevice.Mouse
+                    acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Generic
+                    acceptedButtons: Qt.LeftButton
+                    dragThreshold: 0
+                    grabPermissions: PointerHandler.CanTakeOverFromAnything
+
+                    onActiveChanged: {
+                        if (active) {
+                            if (inkBridge.stateMode === 1) {
+                                inkBridge.beginRegion(centroid.pressPosition.x, centroid.pressPosition.y, "pen")
+                                inkBridge.moveRegion(centroid.position.x, centroid.position.y, "pen")
+                                console.log("InkBridge pen drag started", centroid.pressPosition.x, centroid.pressPosition.y)
+                            }
+                        } else {
+                            if (inkBridge.tracking && inkBridge.inputSource === "pen") {
+                                inkBridge.finishRegion("pen")
+                                console.log("InkBridge pen drag finished", inkBridge.stateMode)
+                            }
+                        }
+                    }
+
+                    onActiveTranslationChanged: {
+                        if (active)
+                            inkBridge.moveRegion(centroid.position.x, centroid.position.y, "pen")
+                    }
+
+                    onCanceled: {
+                        if (inkBridge.inputSource === "pen")
+                            inkBridge.resetSelection()
+                        console.log("InkBridge pen drag canceled")
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: inkBridge.validRegion
+                x: inkBridge.leftEdge
+                y: inkBridge.topEdge
+                width: inkBridge.rightEdge - inkBridge.leftEdge
+                height: inkBridge.bottomEdge - inkBridge.topEdge
+                color: "transparent"
+                border.color: "black"
+                border.width: 3
+            }
+
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.topMargin: 20
+                width: 540
+                height: 78
+                radius: 6
+                color: "white"
+                border.color: "black"
+                border.width: 2
+
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 18
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: inkBridge.stateMode === 1 ? "Drag with pen" : "Region selected"
+                    font.pixelSize: 24
+                    color: "black"
+                }
+
+                Rectangle {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 110
+                    height: 58
+                    color: "white"
+                    border.color: "black"
+                    border.width: 2
+                    radius: 6
+                    Text {
+                        anchors.centerIn: parent
+                        text: "Cancel"
+                        font.pixelSize: 22
+                        color: "black"
+                    }
+                    TapHandler {
+                        acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Finger | PointerDevice.Generic
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: inkBridge.resetSelection()
+                    }
+                }
+
+                Rectangle {
+                    visible: inkBridge.stateMode === 2
+                    anchors.right: parent.right
+                    anchors.rightMargin: 135
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 110
+                    height: 58
+                    color: "black"
+                    radius: 6
+                    Text {
+                        anchors.centerIn: parent
+                        text: "Send"
+                        color: "white"
+                        font.pixelSize: 22
+                    }
+                    TapHandler {
+                        acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Finger | PointerDevice.Generic
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: inkBridge.sendRegion()
+                    }
+                }
+            }
+
+        }
+
+
+        Rectangle {
+            visible: inkBridge.stateMode === 0 && !inkBridge.replyOpen && inkBridge.replyQueue.length > 0
+            anchors.right: parent.right
+            anchors.rightMargin: 24
+            anchors.top: parent.top
+            anchors.topMargin: 238
+            width: 140
+            height: 66
+            radius: 8
+            color: "black"
+            Text {
+                anchors.centerIn: parent
+                text: "AI replies"
+                color: "white"
+                font.pixelSize: 20
+            }
+            TapHandler {
+                acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Finger | PointerDevice.Generic
+                gesturePolicy: TapHandler.ReleaseWithinBounds
+                onTapped: inkBridge.openReply(inkBridge.replyQueue.length-1, false)
+            }
+        }
+
+        Item {
+            anchors.fill: parent
+            visible: inkBridge.replyOpen && inkBridge.replyCurrent !== null
+            z: 100
+            // Consume ordinary touches outside the panel while it is open.
+            MouseArea {
+                anchors.fill: parent
+                preventStealing: true
+            }
+            Rectangle {
+                id: inkBridgeReplyPanel
+                x: inkBridge.replyAnchored && inkBridge.replyCurrent
+                   ? Math.max(8, Math.min(parent.width-width-8, inkBridge.replyCurrent.box[0]*parent.width/1404))
+                   : Math.max(8, (parent.width-width)/2)
+                y: inkBridge.replyAnchored && inkBridge.replyCurrent
+                   ? (inkBridge.replyCurrent.box[1]+inkBridge.replyCurrent.box[3])*parent.height/1872 + 12
+                   : Math.max(8, (parent.height-height)/2)
+                width: Math.min(parent.width-24, Math.max(410, inkBridge.replySize[0]*parent.width/1404+24))
+                height: Math.min(parent.height-24, inkBridge.replySize[1]*parent.height/1872+250)
+                color: "white"
+                border.color: "black"
+                border.width: 3
+                radius: 6
+
+                Text {
+                    anchors.top: parent.top
+                    anchors.topMargin: 12
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: inkBridge.replyCurrent ? "InkBridge  Â·  " + (inkBridge.replyPage+1) + "/" + inkBridge.replyCurrent.pages.length : "InkBridge"
+                    font.pixelSize: 24
+                    color: "black"
+                }
+
+                Image {
+                    id: inkBridgeReplyImage
+                    anchors.top: parent.top
+                    anchors.topMargin: 54
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 188
+                    anchors.left: parent.left
+                    anchors.leftMargin: 12
+                    anchors.right: parent.right
+                    anchors.rightMargin: 12
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: false
+                    source: inkBridge.replyOpen && inkBridge.replyCurrent
+                        ? "file:///home/root/inkbridge-inbox/" + inkBridge.replyCurrent.token + "-" + (inkBridge.replyPage+1) + ".png"
+                        : ""
+                }
+
+                Text {
+                    anchors.centerIn: inkBridgeReplyImage
+                    visible: inkBridgeReplyImage.status === Image.Error
+                    text: "Could not load reply image"
+                    color: "black"
+                    font.pixelSize: 22
+                }
+
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 146
+                    width: parent.width-20
+                    height: 40
+                    text: inkBridge.replyNotice
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: 18
+                    color: "black"
+                }
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 78
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: parent.width-24
+                    height: 62
+                    radius: 5
+                    color: "black"
+                    Text {
+                        anchors.centerIn: parent
+                        text: "Add to InkBridge"
+                        color: "white"
+                        font.pixelSize: 23
+                    }
+                    TapHandler {
+                        acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Finger | PointerDevice.Generic
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: inkBridge.acceptIntoLayer()
+                    }
+                }
+
+                Row {
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 10
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 6
+                    Repeater {
+                        model: ["Older", "Prev", "Next", "Close"]
+                        Rectangle {
+                            width: (inkBridgeReplyPanel.width-48)/4
+                            height: 60
+                            radius: 5
+                            border.width: 2
+                            border.color: "black"
+                            color: modelData === "Close" ? "black" : "white"
+                            opacity: modelData === "Older" && inkBridge.replyIndex === 0 ? 0.4 :
+                                modelData === "Prev" && inkBridge.replyPage === 0 ? 0.4 :
+                                modelData === "Next" && inkBridge.replyCurrent &&
+                                    inkBridge.replyPage+1 >= inkBridge.replyCurrent.pages.length ? 0.4 : 1
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData
+                                font.pixelSize: 20
+                                color: modelData === "Close" ? "white" : "black"
+                            }
+                            TapHandler {
+                                acceptedPointerTypes: PointerDevice.Pen | PointerDevice.Finger | PointerDevice.Generic
+                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                onTapped: {
+                                    if (modelData === "Older")
+                                        inkBridge.openReply(inkBridge.replyIndex-1, false)
+                                    else if (modelData === "Prev")
+                                        inkBridge.changeReplyPage(-1)
+                                    else if (modelData === "Next")
+                                        inkBridge.changeReplyPage(1)
+                                    else
+                                        inkBridge.closeReply()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            visible: inkBridge.stateMode === 0 && inkBridge.statusText !== ""
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: 30
+            width: 340
+            height: 60
+            color: "white"
+            border.color: "black"
+            border.width: 2
+            radius: 6
+            Text {
+                anchors.centerIn: parent
+                text: inkBridge.statusText
+                font.pixelSize: 22
+                color: "black"
+            }
+        }
+    }
+}
+END TRAVERSE
+END AFFECT
+
+
+; Read-only observation of the native document view.
+; Root FocusScope and document.id confirmed by firmware hash table and
+; the public 3.29 fourFingerSwipeForLastDoc extension's integration anchor.
+AFFECT [[1224665461898798997]]
+TRAVERSE [[8397993708429497603]]
+LOCATE AFTER ALL
+INSERT {
+    property string inkBridgeNativeDocumentId: {
+        try {
+            return root.document && root.document.id ? String(root.document.id) : ""
+        } catch (error) {
+            return ""
+        }
+    }
+    property string inkBridgeNativePageId: {
+        try {
+            return root.currentPageId ? String(root.currentPageId) : ""
+        } catch (error) {
+            return ""
+        }
+    }
+}
+END TRAVERSE
+END AFFECT
+
+; Native toolbar insertion hook. Firmware 3.29 toolbar entry point and
+; insertImageFileAsSceneItem(url, scenePoint) are confirmed by the public
+; ingatellent imageStickers extension. All layer checks below are read-only.
+AFFECT [[11313888899523275277]]
+TRAVERSE ?#[[6504254477]]
+LOCATE AFTER ALL
+INSERT {
+    property bool inkBridgeNativeToolbar: true
+    property var inkBridgeNativeController: { return typeof sceneController !== "undefined" ? sceneController : null }
+    property var inkBridgeNativeSceneView: { return typeof sceneView !== "undefined" ? sceneView : null }
+
+    function inkBridgeGetValue(obj, names) {
+        if (!obj)
+            return undefined
+        for (var i=0; i<names.length; ++i) {
+            try {
+                var v = obj[names[i]]
+                if (v !== undefined && v !== null)
+                    return v
+            } catch (e) {}
+        }
+        return undefined
+    }
+
+    // Require a complete, consistent snapshot of native layer indices before any write.
+    function inkBridgeSnapshot() {
+        var ctl = root.inkBridgeNativeController
+        var count = inkBridgeLayersProbe.count
+        if (!ctl || count < 1 || count > 5)
+            return null
+        var names = []
+        var shown = []
+        var active = -1
+        var target = -1
+        for (var i = 0; i < count; ++i) {
+            var row = inkBridgeLayersProbe.itemAt(i)
+            if (!row || typeof row.ibId !== "number" || row.ibId < 0 ||
+                row.ibId >= count || row.ibId % 1 !== 0 || names[row.ibId] !== undefined ||
+                typeof row.ibName !== "string" || !row.ibName.trim() ||
+                typeof row.ibSelected !== "boolean" || typeof row.ibVisible !== "boolean")
+                return null
+            var id = row.ibId
+            names[id] = row.ibName
+            shown[id] = row.ibVisible
+            if (row.ibSelected) {
+                if (active >= 0)
+                    return null
+                active = id
+            }
+            if (row.ibName === "InkBridge") {
+                if (target >= 0)
+                    return null
+                target = id
+            }
+        }
+        if (active < 0 || ctl.currentLayer !== active)
+            return null
+        return {names:names, shown:shown, active:active, target:target}
+    }
+
+    // Each mutation runs once. The MainView timer only retries observations.
+    function inkBridgeInsertNativeImage(job, valid) {
+        var ctl = root.inkBridgeNativeController
+        var unsafe = "Cannot verify layers. Check the page."
+        function phase(name) {
+            job.phase = name
+            job.deadline = Date.now() + 1800
+            console.log("InkBridge layer phase", name)
+        }
+        function waitForUpdate() {
+            if (Date.now() < job.deadline)
+                return ""
+            if (job.attempted)
+                return "requested-check-layer"
+            if (job.created)
+                return "Check new layer. Rename it InkBridge."
+            return unsafe
+        }
+        function matches(a,b) {
+            return JSON.stringify(a) === JSON.stringify(b)
+        }
+        if (!valid() || !ctl || (job.ctl && job.ctl !== ctl))
+            return unsafe
+        var state = root.inkBridgeSnapshot()
+        if (job.phase === "start") {
+            if (!state || !state.shown[state.active])
+                return unsafe
+            if (typeof ctl.insertImageFileAsSceneItem !== "function" ||
+                typeof ctl.setCurrentLayer !== "function" || typeof root.selectSelection !== "function")
+                return "Native layer controls unavailable."
+            job.ctl = ctl
+            job.previous = state.active
+            job.expected = state.names.slice()
+            job.target = state.target
+            if (job.target < 0) {
+                if (job.created)
+                    return "Rename the new layer InkBridge first."
+                if (job.expected.length >= 5)
+                    return "Layer limit reached. Free a layer."
+                if (typeof ctl.addLayer !== "function" || typeof ctl.setLayerName !== "function")
+                    return "Create InkBridge manually."
+                job.target = job.expected.length
+                job.created = true
+                phase("added")
+                ctl.addLayer()
+                return ""
+            }
+            if (!state.shown[job.target])
+                return "Show the InkBridge layer first."
+            phase("selected")
+            if (job.target !== job.previous) {
+                ctl.setCurrentLayer(job.target)
+                return ""
+            }
+        }
+        if (!state)
+            return waitForUpdate()
+        var target = job.target
+        if (job.phase === "added") {
+            if (matches(state.names,job.expected))
+                return waitForUpdate()
+            if (state.names.length !== target+1 || !state.shown[target] || state.target >= 0 ||
+                !matches(state.names.slice(0,target),job.expected))
+                return unsafe
+            if (state.active === job.previous && !job.selectedNew) {
+                job.selectedNew = true
+                ctl.setCurrentLayer(target)
+                return ""
+            }
+            if (state.active !== target)
+                return waitForUpdate()
+            job.defaultName = state.names[target]
+            job.expected.push("InkBridge")
+            phase("renamed")
+            ctl.setLayerName(target,"InkBridge")
+            return ""
+        }
+        if (job.phase === "renamed" && state.names[target] === job.defaultName &&
+            matches(state.names.slice(0,target),job.expected.slice(0,target)) &&
+            state.names.length === job.expected.length) {
+            if (Date.now() >= job.deadline && state.active === target && state.shown[job.previous])
+                ctl.setCurrentLayer(job.previous)
+            return waitForUpdate()
+        }
+        if (!matches(state.names,job.expected) || state.target !== target || !state.shown[target])
+            return job.attempted ? "requested-check-layer" : unsafe
+        if (job.phase === "restored") {
+            if (state.active === job.previous)
+                return "requested"
+            return waitForUpdate()
+        }
+        if (job.attempted)
+            return "requested-check-layer"
+        if (state.active !== target)
+            return waitForUpdate()
+        root.selectSelection()
+        state = root.inkBridgeSnapshot()
+        if (!valid() || root.inkBridgeNativeController !== ctl || !state ||
+            !matches(state.names,job.expected) || state.active !== target ||
+            state.target !== target || !state.shown[target])
+            return unsafe
+        job.attempted = true
+        try {
+            ctl.insertImageFileAsSceneItem(job.url,job.origin)
+        } finally {
+            if (job.previous !== target && valid() && root.inkBridgeNativeController === ctl) {
+                var after = root.inkBridgeSnapshot()
+                if (after && after.active === target && after.shown[job.previous] &&
+                    matches(after.names,job.expected)) {
+                    phase("restored")
+                    ctl.setCurrentLayer(job.previous)
+                }
+            }
+        }
+        if (job.phase === "restored")
+            return ""
+        return job.previous === target ? "requested" : "requested-check-layer"
+    }
+
+    Repeater {
+        id: inkBridgeLayersProbe
+        model: { return typeof root.layersModel !== "undefined" ? root.layersModel : null }
+        delegate: Item {
+            visible: false
+            width: 0
+            height: 0
+            property var ibModel: { return typeof model !== "undefined" ? model : null }
+            property var ibData: { return typeof modelData !== "undefined" ? modelData : null }
+            property var ibName: {
+                var v = root.inkBridgeGetValue(ibModel, ["layerName"])
+                return v !== undefined ? v : root.inkBridgeGetValue(ibData, ["layerName"])
+            }
+            property var ibId: {
+                var v = root.inkBridgeGetValue(ibModel, ["layerIndex"])
+                return v !== undefined ? v : root.inkBridgeGetValue(ibData, ["layerIndex"])
+            }
+            property var ibSelected: {
+                var v = root.inkBridgeGetValue(ibModel, ["layerSelected"])
+                return v !== undefined ? v : root.inkBridgeGetValue(ibData, ["layerSelected"])
+            }
+            property var ibVisible: {
+                var v = root.inkBridgeGetValue(ibModel, ["layerVisible"])
+                return v !== undefined ? v : root.inkBridgeGetValue(ibData, ["layerVisible"])
+            }
+        }
+    }
+}
+END TRAVERSE
+END AFFECT
